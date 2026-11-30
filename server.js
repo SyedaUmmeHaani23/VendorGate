@@ -1,0 +1,185 @@
+import express from 'express';
+import { DatabaseSync } from 'node:sqlite';
+import { randomBytes } from 'node:crypto';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+import { page, landing } from './ui.js';
+
+const BASE = process.env.BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
+const db = new DatabaseSync(process.env.DB_PATH || 'data.db');
+db.exec(`create table if not exists ws(token text primary key, business text);
+create table if not exists v(id text primary key, token text, name text, email text, gstin text, pan text, acct text,
+  ifsc text, holder text, status text, chg integer default 0, audit text default '', created text)`);
+
+try { db.exec('alter table ws add column created text'); } catch {}
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const norm = s => String(s || '').toUpperCase().replace(/\s/g, '');
+const A = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const STATES = { '29': 'Karnataka', '27': 'Maharashtra', '07': 'Delhi', '33': 'Tamil Nadu', '36': 'Telangana', '24': 'Gujarat', '09': 'Uttar Pradesh', '19': 'West Bengal' };
+
+// Real GSTIN checksum (mod-36), no AI involved
+const gstOk = g => {
+  if (!/^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(g)) return false;
+  let s = 0;
+  for (let i = 0; i < 14; i++) { const p = A.indexOf(g[i]) * (i % 2 ? 2 : 1); s += Math.floor(p / 36) + (p % 36); }
+  return A[(36 - (s % 36)) % 36] === g[14];
+};
+const ifscOk = i => /^[A-Z]{4}0[A-Z0-9]{6}$/.test(i);
+const flags = (v, all) => {
+  const f = [];
+  if (v.gstin && !gstOk(v.gstin)) f.push('Invalid GSTIN (checksum fails)');
+  if (v.gstin && gstOk(v.gstin) && v.pan && v.gstin.slice(2, 12) !== v.pan) f.push('PAN does not match the PAN inside GSTIN');
+  if (v.ifsc && !ifscOk(v.ifsc)) f.push('Invalid IFSC format');
+  if (v.acct && !/^\d{9,18}$/.test(v.acct)) f.push('Bank account number looks wrong');
+  if (v.acct && all.some(o => o.id !== v.id && o.acct === v.acct)) f.push('Bank account already used by another vendor');
+  return f;
+};
+const allFlags = (v, all) => [...flags(v, all), ...(v.chg ? ['Bank details changed after approval: verify by phone before approving'] : [])];
+const risk = (v, rows) => Math.min(100, flags(v, rows).length * 30 + (v.chg ? 35 : 0) + (v.status !== 'invited' && (!v.gstin || !v.acct) ? 15 : 0));
+const ring = r => { const c = r > 60 ? '#ff5d5d' : r > 20 ? '#ffb84d' : '#2bf0b4'; return `<div class=rw><svg class=ring viewBox="0 0 44 44"><circle class=t cx=22 cy=22 r=18 /><circle class=v cx=22 cy=22 r=18 stroke="${c}" style="--o:${113 - 113 * r / 100}" /></svg><small style="color:${c}">${r}</small></div>`; };
+const stamp = (v, msg) => v.audit + `${new Date().toISOString().slice(0, 16).replace('T', ' ')}  ${msg}\n`;
+const all = t => db.prepare('select * from v where token=?').all(t);
+const getWs = t => db.prepare('select * from ws where token=?').get(t);
+
+function saveFields(old, d, actor) {
+  const f = { name: String(d.name ?? old.name).trim(), gstin: norm(d.gstin), pan: norm(d.pan), acct: norm(d.acct), ifsc: norm(d.ifsc), holder: String(d.holder || '').trim() };
+  const bankChanged = old.status === 'approved' && (f.acct !== old.acct || f.ifsc !== old.ifsc);
+  const status = bankChanged ? 'submitted' : (old.status === 'approved' ? 'approved' : 'submitted');
+  db.prepare('update v set name=?,gstin=?,pan=?,acct=?,ifsc=?,holder=?,status=?,chg=?,audit=? where id=?')
+    .run(f.name, f.gstin, f.pan, f.acct, f.ifsc, f.holder, status, bankChanged ? 1 : old.chg, stamp(old, `${actor} updated details${bankChanged ? ' (BANK CHANGED after approval)' : ''}`), old.id);
+}
+
+
+const fieldsHtml = v => `Legal / business name<input name=name value="${esc(v.name)}" required>
+GSTIN<input name=gstin value="${esc(v.gstin)}" placeholder="29ABCDE1234F1Z5">
+PAN<input name=pan value="${esc(v.pan)}" placeholder="ABCDE1234F">
+Account holder name<input name=holder value="${esc(v.holder)}">
+Bank account number<input name=acct value="${esc(v.acct)}">
+IFSC<input name=ifsc value="${esc(v.ifsc)}" placeholder="HDFC0001234">`;
+
+const app = express();
+app.use(express.urlencoded({ extended: false }));
+app.use(express.json());
+app.use(express.static('public'));
+
+app.get('/', (_, res) => res.send(landing()));
+
+app.post('/signup', (req, res) => {
+  const t = randomBytes(16).toString('hex');
+  db.prepare('insert into ws(token,business,created) values(?,?,?)').run(t, req.body.business, new Date().toISOString()); res.redirect(`/app/${t}`);
+});
+
+
+app.get('/admin', (req, res) => {
+  if (!ADMIN_KEY) return res.status(404).send(page('Admin', '<div class=wrap><h1>Admin is off</h1><p class=mut>Set the ADMIN_KEY environment variable, then open /admin?key=YOURKEY</p></div>'));
+  if (req.query.key !== ADMIN_KEY) return res.status(403).send('Forbidden');
+  const rows = db.prepare(`select w.token, w.business, w.created, count(v.id) n, coalesce(sum(v.status='invited'),0) inv, coalesce(sum(v.status='submitted'),0) sub,
+    coalesce(sum(v.status='approved'),0) app, coalesce(sum(v.chg),0) chg, max(v.created) last from ws w left join v on v.token=w.token group by w.token order by coalesce(w.created,'') desc`).all();
+  res.send(page('Admin', `<div class=wrap><h1>All workspaces</h1><p class=mut>${rows.length} workspaces · ${rows.reduce((a, r) => a + r.n, 0)} vendors in total</p>
+<div class=tw><table><tr><th>Company<th>Created<th>Vendors<th>Waiting vendor<th>To review<th>Approved<th>Bank changed<th>Last activity<th></tr>${rows.map(r => `<tr class=row><td>${esc(r.business)}<td>${esc((r.created || '').slice(0, 16).replace('T', ' '))}<td>${r.n}<td>${r.inv}<td>${r.sub}<td>${r.app}<td>${r.chg ? '<span class=flag>' + r.chg + '</span>' : 0}<td>${esc((r.last || '').slice(0, 16).replace('T', ' '))}<td><a href="/app/${r.token}">Open →</a></tr>`).join('') || '<tr><td colspan=9 class=mut>No workspaces yet.</tr>'}</table></div></div>`, false));
+});
+
+app.get('/app/:t', (req, res) => {
+  const ws = getWs(req.params.t); if (!ws) return res.status(404).send('Not found');
+  const rows = all(ws.token).sort((a, b) => b.created.localeCompare(a.created));
+  const n = f => rows.filter(f).length, fl = v => allFlags(v, rows).length > 0 && v.status !== 'invited';
+  res.send(page(ws.business, `<div class=wrap><h1>${esc(ws.business)}</h1><p class=mut>Vendor safety dashboard</p>
+<div class=kpi><div class=card><b data-count="${rows.length}">0</b><span class=mut>Vendors</span></div><div class=card><b data-count="${n(v => v.status === 'submitted')}">0</b><span class=mut>Awaiting review</span></div>
+<div class=card><b data-count="${n(v => v.status === 'approved')}">0</b><span class=mut>Approved</span></div><div class=card><b data-count="${n(fl)}" style="color:var(--bad)">0</b><span class=mut>Red-flagged</span></div></div>
+<div class=card><b>Connect Claude</b><p class=mut>Claude → Settings → Connectors → Add custom connector → paste:</p><code>${BASE}/mcp/${ws.token}</code></div>
+<div class=bar2><input id=q placeholder="Search vendors…"><div class=chips>${['all', 'invited', 'submitted', 'approved', 'hold', 'rejected', 'flagged'].map(f => `<button class="chip ${f === 'all' ? 'on' : ''}" data-f=${f}>${f}</button>`).join('')}
+<a class="btn ghost" href="/app/${ws.token}/export.csv">Export approved CSV</a></div></div>
+<div class=tw><table><tr><th>Vendor<th>Status<th>Risk<th>Checks<th></tr>${rows.map(v => { const f = allFlags(v, rows);
+  return `<tr class=row data-st=${v.status} data-fl=${fl(v) ? 1 : 0}><td>${esc(v.name)}<br><span class=mut>${esc(v.email)}</span><td><span class="b ${v.status}">${v.status}</span><td>${v.status === 'invited' ? '' : ring(risk(v, rows))}
+<td>${v.status === 'invited' ? '<span class=mut>Waiting for vendor</span>' : f.length ? f.map(x => `<div class=flag>⚠ ${esc(x)}</div>`).join('') : '<span class=ok>✓ All checks passed</span>'}
+<td><a href="/app/${ws.token}/v/${v.id}">Review →</a></tr>`; }).join('') || '<tr><td colspan=5 class=mut>No vendors yet. Ask Claude to onboard one.</tr>'}</table></div></div>`));
+});
+
+app.get('/app/:t/v/:id', (req, res) => {
+  const ws = getWs(req.params.t), v = db.prepare('select * from v where id=? and token=?').get(req.params.id, req.params.t);
+  if (!ws || !v) return res.status(404).send('Not found');
+  const f = allFlags(v, all(ws.token));
+  const st = s => `<form method=post action="/app/${ws.token}/v/${v.id}/status" style=display:inline><input type=hidden name=status value=${s}><button class="${s === 'rejected' ? 'red' : s === 'hold' ? 'grey' : ''}">${s[0].toUpperCase() + s.slice(1)}</button></form>`;
+  res.send(page('Review vendor', `<div class=wrap><a href="/app/${ws.token}">← Back</a><h1>${esc(v.name)}</h1>
+<p>Status: <span class="b ${v.status}">${v.status}</span> · Vendor link: <a href="/v/${v.id}">/v/${v.id}</a></p>
+${v.gstin && gstOk(v.gstin) ? `<p class=ok>GSTIN valid · State: ${STATES[v.gstin.slice(0, 2)] || 'code ' + v.gstin.slice(0, 2)} · PAN inside GSTIN: ${v.gstin.slice(2, 12)}</p>` : ''}
+${f.map(x => `<div class=flag>⚠ ${esc(x)}</div>`).join('')}
+<form method=post class=card>${fieldsHtml(v)}<button>Save changes</button></form>
+<p>${st('approved')}${st('hold')}${st('rejected')}</p>
+<h3>Audit trail</h3><pre class=mut>${esc(v.audit)}</pre></div>`));
+});
+
+app.post('/app/:t/v/:id', (req, res) => {
+  const v = db.prepare('select * from v where id=? and token=?').get(req.params.id, req.params.t); if (!v) return res.status(404).send('Not found');
+  saveFields(v, req.body, 'Finance'); res.redirect(`/app/${req.params.t}/v/${v.id}`);
+});
+
+app.post('/app/:t/v/:id/status', (req, res) => {
+  const v = db.prepare('select * from v where id=? and token=?').get(req.params.id, req.params.t); if (!v) return res.status(404).send('Not found');
+  const s = ['approved', 'hold', 'rejected'].includes(req.body.status) ? req.body.status : null; if (!s) return res.status(400).send('Bad status');
+  if (s === 'approved' && (flags(v, all(v.token)).length || !v.gstin || !v.acct || !v.ifsc))
+    return res.send(page('Blocked', `<h1>Cannot approve yet</h1><p>Fix the red flags and fill GSTIN and bank details first.</p><a href="/app/${v.token}/v/${v.id}">← Back</a>`));
+  db.prepare('update v set status=?,chg=0,audit=? where id=?').run(s, stamp(v, `Finance marked ${s}`), v.id);
+  res.redirect(`/app/${req.params.t}`);
+});
+
+app.get('/app/:t/export.csv', (req, res) => {
+  const rows = all(req.params.t).filter(v => v.status === 'approved');
+  res.type('text/csv').send('name,gstin,pan,account_holder,account_no,ifsc\n' + rows.map(v => [v.name, v.gstin, v.pan, v.holder, v.acct, v.ifsc].map(x => `"${String(x).replace(/"/g, '""')}"`).join(',')).join('\n'));
+});
+
+const vendorForm = (v, ws, errs = '') => page('Vendor details', `<div class=wrap><h1>${esc(ws.business)}</h1><p>Please share your details so we can pay you. Only the finance team sees this.</p>
+${errs}<form method=post class=card>${fieldsHtml(v)}<button>Submit</button></form></div>`);
+
+app.get('/v/:id', (req, res) => {
+  const v = db.prepare('select * from v where id=?').get(req.params.id); if (!v) return res.status(404).send('Not found');
+  res.send(vendorForm(v, getWs(v.token)));
+});
+
+app.post('/v/:id', (req, res) => {
+  const v = db.prepare('select * from v where id=?').get(req.params.id); if (!v) return res.status(404).send('Not found');
+  const d = { ...req.body, gstin: norm(req.body.gstin), pan: norm(req.body.pan), ifsc: norm(req.body.ifsc), acct: norm(req.body.acct) };
+  const errs = [];
+  if (!gstOk(d.gstin)) errs.push('GSTIN is not valid. Please re-check it.');
+  else if (d.pan && d.pan !== d.gstin.slice(2, 12)) errs.push('PAN does not match your GSTIN.');
+  if (!ifscOk(d.ifsc)) errs.push('IFSC is not valid.');
+  if (!/^\d{9,18}$/.test(d.acct)) errs.push('Bank account number should be 9 to 18 digits.');
+  if (errs.length) return res.send(vendorForm({ ...v, ...d }, getWs(v.token), errs.map(e => `<div class=flag>⚠ ${esc(e)}</div>`).join('')));
+  saveFields(v, d, 'Vendor'); res.send(page('Thanks', '<h1>Thank you</h1><p>Your details are submitted. The finance team will review them.</p>'));
+});
+
+function buildServer(ws) {
+  const s = new McpServer({ name: 'vendorgate', version: '1.0.0' });
+  const text = t => ({ content: [{ type: 'text', text: t }] });
+  s.registerTool('onboard_vendor', {
+    description: 'Start onboarding a vendor. Pass any details you can read from the user\'s email, invoice or message (do not guess). Returns a link to send the vendor to fill the rest, and a finance review link. Approval is only possible by a human in the app.',
+    inputSchema: { vendor_name: z.string(), vendor_email: z.string().optional(), gstin: z.string().optional(), pan: z.string().optional(),
+      bank_account: z.string().optional(), ifsc: z.string().optional(), account_holder: z.string().optional() }
+  }, async a => {
+    const id = randomBytes(4).toString('hex'), has = a.gstin || a.bank_account;
+    db.prepare('insert into v values(?,?,?,?,?,?,?,?,?,?,0,?,?)').run(id, ws.token, a.vendor_name, a.vendor_email || '', norm(a.gstin), norm(a.pan), norm(a.bank_account), norm(a.ifsc),
+      a.account_holder || '', has ? 'submitted' : 'invited', `${new Date().toISOString().slice(0, 16).replace('T', ' ')}  Created via Claude\n`, new Date().toISOString());
+    const v = db.prepare('select * from v where id=?').get(id), f = flags(v, all(ws.token));
+    return text(`Vendor "${a.vendor_name}" created (${v.status}).\nSend this to the vendor: ${BASE}/v/${id}\nFinance review: ${BASE}/app/${ws.token}/v/${id}\n${f.length ? 'Red flags: ' + f.join('; ') : 'No red flags so far.'}`);
+  });
+  s.registerTool('list_vendors', { description: 'List vendors with status and red flags.', inputSchema: { status: z.enum(['invited', 'submitted', 'approved', 'hold', 'rejected']).optional() } }, async a => {
+    const rows = all(ws.token).filter(v => !a.status || v.status === a.status);
+    return text(rows.map(v => `${v.id} | ${v.name} | ${v.status} | ${allFlags(v, rows).join('; ') || 'clean'}`).join('\n') || 'No vendors.');
+  });
+  s.registerTool('risk_report', { description: 'Vendors that have red flags and need human attention.', inputSchema: {} }, async () => {
+    const rows = all(ws.token), risky = rows.filter(v => allFlags(v, rows).length);
+    return text(risky.map(v => `${v.name} (${v.status}): ${allFlags(v, rows).join('; ')}\nReview: ${BASE}/app/${ws.token}/v/${v.id}`).join('\n\n') || 'No red flags.');
+  });
+  return s;
+}
+
+app.post('/mcp/:t', async (req, res) => {
+  const ws = getWs(req.params.t); if (!ws) return res.status(404).json({ error: 'Invalid workspace token' });
+  const server = buildServer(ws), transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on('close', () => { transport.close(); server.close(); });
+  await server.connect(transport); await transport.handleRequest(req, res, req.body);
+});
+app.all('/mcp/:t', (_, res) => res.status(405).json({ error: 'Use POST' }));
+app.listen(process.env.PORT || 3000, () => console.log('VendorGate on', BASE));
