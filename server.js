@@ -1,4 +1,6 @@
 import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -7,7 +9,9 @@ import { z } from 'zod';
 import { page, landing } from './ui.js';
 
 const BASE = process.env.BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
-const db = new DatabaseSync(process.env.DB_PATH || 'data.db');
+const DBP = process.env.DB_PATH || 'data.db';
+try { fs.mkdirSync(path.dirname(DBP), { recursive: true }); } catch {}
+const db = new DatabaseSync(DBP);
 db.exec(`create table if not exists ws(token text primary key, business text);
 create table if not exists v(id text primary key, token text, name text, email text, gstin text, pan text, acct text,
   ifsc text, holder text, status text, chg integer default 0, audit text default '', created text)`);
@@ -68,7 +72,8 @@ app.get('/', (_, res) => res.send(landing()));
 
 app.post('/signup', (req, res) => {
   const t = randomBytes(16).toString('hex');
-  db.prepare('insert into ws(token,business,created) values(?,?,?)').run(t, req.body.business, new Date().toISOString()); res.redirect(`/app/${t}`);
+  db.prepare('insert into ws(token,business,created) values(?,?,?)').run(t, req.body.business, new Date().toISOString());
+  console.log('NEW WORKSPACE:', req.body.business); res.redirect(`/app/${t}`);
 });
 
 
@@ -182,4 +187,20 @@ app.post('/mcp/:t', async (req, res) => {
   await server.connect(transport); await transport.handleRequest(req, res, req.body);
 });
 app.all('/mcp/:t', (_, res) => res.status(405).json({ error: 'Use POST' }));
+
+// Demo workspace with a fixed token, re-created automatically if the server's storage is ever wiped.
+const gstCheck = g => { let s = 0; for (let i = 0; i < 14; i++) { const p = A.indexOf(g[i]) * (i % 2 ? 2 : 1); s += Math.floor(p / 36) + (p % 36); } return A[(36 - (s % 36)) % 36]; };
+const mkGst = (st, pan) => { const b = st + pan + '1Z'; return b + gstCheck(b); };
+const DEMO = process.env.DEMO_TOKEN;
+if (DEMO && !getWs(DEMO)) {
+  const now = new Date().toISOString();
+  db.prepare('insert into ws(token,business,created) values(?,?,?)').run(DEMO, 'Demo Company', now);
+  const add = (name, email, pan, acct, ifsc, st, status, pan2) => db.prepare('insert into v values(?,?,?,?,?,?,?,?,?,?,0,?,?)').run(randomBytes(4).toString('hex'), DEMO, name, email,
+    pan ? mkGst(st, pan) : '', pan2 || pan, acct, ifsc, name, status, now.slice(0, 16).replace('T', ' ') + '  Seeded demo vendor\n', now);
+  add('Sharma Packaging', 'accounts@sharma.in', 'ABCDE1234F', '50100123456789', 'HDFC0001234', '29', 'submitted');
+  add('Zen Traders', 'pay@zentraders.in', 'AAACZ4321B', '70300555566667', 'SBIN0001111', '27', 'submitted');
+  add('Priya Textiles', 'hello@priyatextiles.in', 'AAAPT2222M', '70300555566667', 'SBIN0001111', '24', 'approved');
+  add('Kiran Logistics', 'ap@kiranlogistics.in', 'AAAPK1111L', '60200987654321', 'ICIC0000456', '33', 'submitted', 'AAAPK9999L');
+  add('Acme Foods', 'finance@acmefoods.in', '', '', '', '', 'invited');
+}
 app.listen(process.env.PORT || 3000, () => console.log('VendorGate on', BASE));
