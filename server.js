@@ -2,11 +2,11 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { page, landing } from './ui.js';
+import { page, landing, DEMO_EMAIL, DEMO_PASS } from './ui.js';
 
 const BASE = process.env.BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
 const DBP = process.env.DB_PATH || 'data.db';
@@ -18,6 +18,7 @@ create table if not exists v(id text primary key, token text, name text, email t
 
 try { db.exec('alter table ws add column created text'); } catch {}
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const DEMO = process.env.DEMO_TOKEN;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const norm = s => String(s || '').toUpperCase().replace(/\s/g, '');
 const A = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -47,6 +48,19 @@ const stamp = (v, msg) => v.audit + `${new Date().toISOString().slice(0, 16).rep
 const all = t => db.prepare('select * from v where token=?').all(t);
 const getWs = t => db.prepare('select * from ws where token=?').get(t);
 
+db.exec(`create table if not exists users(email text primary key, salt text, hash text, token text);
+create table if not exists sess(id text primary key, email text, created text)`);
+const hashPw = (pw, salt) => scryptSync(pw, salt, 32).toString('hex');
+function addUser(email, pw, token) { const salt = randomBytes(16).toString('hex'); db.prepare('insert into users values(?,?,?,?)').run(email, salt, hashPw(pw, salt), token); }
+const checkPw = (u, pw) => { const a = Buffer.from(hashPw(pw, u.salt), 'hex'), b = Buffer.from(u.hash, 'hex'); return a.length === b.length && timingSafeEqual(a, b); };
+const getCookie = (req, n) => (req.headers.cookie || '').split(';').map(c => c.trim().split('=')).find(([k]) => k === n)?.[1];
+const meOf = req => { const id = getCookie(req, 'vg'); return id ? db.prepare('select u.* from sess s join users u on u.email=s.email where s.id=?').get(id) : null; };
+function startSession(req, res, email) {
+  const id = randomBytes(24).toString('hex'); db.prepare('insert into sess values(?,?,?)').run(id, email, new Date().toISOString());
+  res.setHeader('Set-Cookie', `vg=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`);
+}
+
+
 function saveFields(old, d, actor) {
   const f = { name: String(d.name ?? old.name).trim(), gstin: norm(d.gstin), pan: norm(d.pan), acct: norm(d.acct), ifsc: norm(d.ifsc), holder: String(d.holder || '').trim() };
   const bankChanged = old.status === 'approved' && (f.acct !== old.acct || f.ifsc !== old.ifsc);
@@ -68,13 +82,31 @@ app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 app.use(express.static('public'));
 
-app.get('/', (_, res) => res.send(landing()));
+app.get('/', (_, res) => res.send(landing(!!DEMO)));
 
 app.post('/signup', (req, res) => {
+  const business = String(req.body.business || '').trim(), em = String(req.body.email || '').trim().toLowerCase(), pw = String(req.body.password || '');
+  const err = m => res.status(400).send(page('Sign up', `<div class=wrap><h1>Sign up</h1><div class=flag>⚠ ${esc(m)}</div><p><a href="/#start">← Back</a> · <a href="/login">Log in</a></p></div>`));
+  if (!business || !/^\S+@\S+\.\S+$/.test(em)) return err('Enter a company name and a valid email.');
+  if (pw.length < 6) return err('Password must be at least 6 characters.');
+  if (db.prepare('select 1 from users where email=?').get(em)) return err('This email already has an account. Please log in.');
   const t = randomBytes(16).toString('hex');
-  db.prepare('insert into ws(token,business,created) values(?,?,?)').run(t, req.body.business, new Date().toISOString());
-  console.log('NEW WORKSPACE:', req.body.business); res.redirect(`/app/${t}`);
+  db.prepare('insert into ws(token,business,created) values(?,?,?)').run(t, business, new Date().toISOString());
+  addUser(em, pw, t); startSession(req, res, em); console.log('NEW WORKSPACE:', business, em);
+  res.redirect(`/app/${t}`);
 });
+const loginPage = (msg = '') => page('Log in', `<div class=wrap style="max-width:460px"><h1>Log in</h1>${msg}
+${DEMO ? `<div class=card><b>Try the demo</b><p class=mut>Email: <code>${DEMO_EMAIL}</code><br>Password: <code>${DEMO_PASS}</code></p></div>` : ''}
+<form method=post action=/login class=card>Email<input name=email type=email required>Password<input name=password type=password required><button>Log in</button></form>
+<p class=mut>New here? <a href="/#start">Create a workspace</a></p></div>`);
+app.get('/login', (req, res) => res.send(loginPage()));
+app.post('/login', (req, res) => {
+  const em = String(req.body.email || '').trim().toLowerCase(), u = db.prepare('select * from users where email=?').get(em);
+  if (!u || !checkPw(u, String(req.body.password || ''))) return res.status(401).send(loginPage('<div class=flag>⚠ Wrong email or password.</div>'));
+  startSession(req, res, em); res.redirect(`/app/${u.token}`);
+});
+app.post('/logout', (req, res) => { const id = getCookie(req, 'vg'); if (id) db.prepare('delete from sess where id=?').run(id); res.setHeader('Set-Cookie', 'vg=; Path=/; Max-Age=0'); res.redirect('/'); });
+app.get('/app', (req, res) => { const u = meOf(req); res.redirect(u ? `/app/${u.token}` : '/login'); });
 
 
 app.get('/admin', (req, res) => {
@@ -90,7 +122,7 @@ app.get('/app/:t', (req, res) => {
   const ws = getWs(req.params.t); if (!ws) return res.status(404).send('Not found');
   const rows = all(ws.token).sort((a, b) => b.created.localeCompare(a.created));
   const n = f => rows.filter(f).length, fl = v => allFlags(v, rows).length > 0 && v.status !== 'invited';
-  res.send(page(ws.business, `<div class=wrap><h1>${esc(ws.business)}</h1><p class=mut>Vendor safety dashboard</p>
+  res.send(page(ws.business, `<div class=wrap><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><div><h1>${esc(ws.business)}</h1><p class=mut>Vendor safety dashboard${meOf(req) ? ' · ' + esc(meOf(req).email) : ''}</p></div>${meOf(req) ? '<form method=post action=/logout><button class="btn ghost">Log out</button></form>' : '<a class="btn ghost" href=/login>Log in</a>'}</div>
 <div class=kpi><div class=card><b data-count="${rows.length}">0</b><span class=mut>Vendors</span></div><div class=card><b data-count="${n(v => v.status === 'submitted')}">0</b><span class=mut>Awaiting review</span></div>
 <div class=card><b data-count="${n(v => v.status === 'approved')}">0</b><span class=mut>Approved</span></div><div class=card><b data-count="${n(fl)}" style="color:var(--bad)">0</b><span class=mut>Red-flagged</span></div></div>
 <div class=card><b>Connect Claude</b><p class=mut>Claude → Settings → Connectors → Add custom connector → paste:</p><code>${BASE}/mcp/${ws.token}</code></div>
@@ -191,7 +223,6 @@ app.all('/mcp/:t', (_, res) => res.status(405).json({ error: 'Use POST' }));
 // Demo workspace with a fixed token, re-created automatically if the server's storage is ever wiped.
 const gstCheck = g => { let s = 0; for (let i = 0; i < 14; i++) { const p = A.indexOf(g[i]) * (i % 2 ? 2 : 1); s += Math.floor(p / 36) + (p % 36); } return A[(36 - (s % 36)) % 36]; };
 const mkGst = (st, pan) => { const b = st + pan + '1Z'; return b + gstCheck(b); };
-const DEMO = process.env.DEMO_TOKEN;
 if (DEMO && !getWs(DEMO)) {
   const now = new Date().toISOString();
   db.prepare('insert into ws(token,business,created) values(?,?,?)').run(DEMO, 'Demo Company', now);
@@ -203,4 +234,5 @@ if (DEMO && !getWs(DEMO)) {
   add('Kiran Logistics', 'ap@kiranlogistics.in', 'AAAPK1111L', '60200987654321', 'ICIC0000456', '33', 'submitted', 'AAAPK9999L');
   add('Acme Foods', 'finance@acmefoods.in', '', '', '', '', 'invited');
 }
+if (DEMO && !db.prepare('select 1 from users where email=?').get(DEMO_EMAIL)) addUser(DEMO_EMAIL, DEMO_PASS, DEMO);
 app.listen(process.env.PORT || 3000, () => console.log('VendorGate on', BASE));

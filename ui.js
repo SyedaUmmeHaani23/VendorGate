@@ -107,9 +107,11 @@ const head = t => `<!doctype html><html lang=en><head><meta charset=utf-8><meta 
 <link href="https://fonts.googleapis.com/css2?family=Albert+Sans:wght@400;500;700&family=Bodoni+Moda:ital,wght@0,400;0,500;1,400&family=Martian+Mono:wght@400;500&display=swap" rel=stylesheet><style>${css}</style></head>`;
 export const page = (title, body, bare = false) => `${head(title)}<body><div id=bar></div>${bare ? '' : '<div class=topbar><b>Vendor<i>Gate</i></b><span class=mono>Workspace</span></div>'}${body}<script>${js}</script></body></html>`;
 
-export const landing = () => page('VendorGate: stop vendor payment fraud', `
+export const DEMO_EMAIL = 'demo@vendorgate.app';
+export const DEMO_PASS = process.env.DEMO_PASSWORD || 'Demo@12345';
+export const landing = (demo = false) => page('VendorGate: stop vendor payment fraud', `
 <div id=pre><div><b>Vendor<i>Gate</i></b><u></u></div></div>
-<nav><b>Vendor<i>Gate</i></b><div class=links><a href="#how">Flow</a><a href="#catch">Checks</a><a href="#why">Why</a><a href="#pricing">Pricing</a><a href="#faq">FAQ</a></div><a class=btn href="#start" style=margin:0>Create workspace</a></nav>
+<nav><b>Vendor<i>Gate</i></b><div class=links><a href="#how">Flow</a><a href="#catch">Checks</a><a href="#why">Why</a><a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="/login">Log in</a></div><a class=btn href="#start" style=margin:0>Create workspace</a></nav>
 <div class=rail><a href="#top" data-l=Gate></a><a href="#how" data-l=Flow></a><a href="#catch" data-l=Checks></a><a href="#why" data-l=Why></a><a href="#pricing" data-l=Pricing></a><a href="#faq" data-l=FAQ></a><a href="#start" data-l=Start></a></div>
 <section class=stage id=stage data-ch=Gate><div class=pin>
 <div class=copy id=copy><span class=mono>Vendor payment safety · India</span><h1>Pay vendors.<br><em>Not fraudsters.</em></h1>
@@ -156,5 +158,5 @@ export const landing = () => page('VendorGate: stop vendor payment fraud', `
 <details><summary>Do my vendors need an account?</summary><p>No. They open a link, enter their details and submit. Wrong GSTIN or IFSC values are refused immediately.</p></details>
 <details><summary>What happens if a bank account changes later?</summary><p>The vendor goes back to review with a red flag asking you to verify by phone before approving again.</p></details></div></section>
 <section class=s id=start data-ch=Start><div class=card data-reveal><h2 class=sec style=margin-bottom:8px>Create your <em>workspace</em></h2><p class=mut>Free to try. Takes ten seconds.</p>
-<form method=post action=/signup>Company name<input name=business required placeholder="Acme Foods Pvt Ltd"><button>Create workspace →</button></form></div></section></main>
+<form method=post action=/signup>Company name<input name=business required placeholder="Acme Foods Pvt Ltd">Work email<input name=email type=email required placeholder="you@company.com">Password (min 6 characters)<input name=password type=password minlength=6 required><button>Create workspace →</button></form><p class=mut>Already have an account? <a href="/login">Log in</a></p>${demo ? `<p class=mut>Demo login: <code>${DEMO_EMAIL}</code> / <code>${DEMO_PASS}</code></p>` : ''}</div></section></main>
 <footer><div><b>Vendor<i>Gate</i></b><br>Stop vendor-payment fraud before money moves.</div><div>Built on MCP · No AI inside<br>© 2026 VendorGate</div></footer>`, true);
