@@ -2,7 +2,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -17,7 +17,9 @@ create table if not exists v(id text primary key, token text, name text, email t
   ifsc text, holder text, status text, chg integer default 0, audit text default '', created text)`);
 
 try { db.exec('alter table ws add column created text'); } catch {}
-const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@vendorgate.app').toLowerCase();
+const ADMIN_PASS = process.env.ADMIN_PASSWORD || process.env.ADMIN_KEY || '';
+const same = (a, b) => timingSafeEqual(createHash('sha256').update(String(a)).digest(), createHash('sha256').update(String(b)).digest());
 const DEMO = process.env.DEMO_TOKEN;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const norm = s => String(s || '').toUpperCase().replace(/\s/g, '');
@@ -55,6 +57,7 @@ function addUser(email, pw, token) { const salt = randomBytes(16).toString('hex'
 const checkPw = (u, pw) => { const a = Buffer.from(hashPw(pw, u.salt), 'hex'), b = Buffer.from(u.hash, 'hex'); return a.length === b.length && timingSafeEqual(a, b); };
 const getCookie = (req, n) => (req.headers.cookie || '').split(';').map(c => c.trim().split('=')).find(([k]) => k === n)?.[1];
 const meOf = req => { const id = getCookie(req, 'vg'); return id ? db.prepare('select u.* from sess s join users u on u.email=s.email where s.id=?').get(id) : null; };
+const isAdmin = req => { const id = getCookie(req, 'vg'); return !!(id && db.prepare("select 1 from sess where id=? and email='__admin__'").get(id)); };
 function startSession(req, res, email) {
   const id = randomBytes(24).toString('hex'); db.prepare('insert into sess values(?,?,?)').run(id, email, new Date().toISOString());
   res.setHeader('Set-Cookie', `vg=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`);
@@ -102,6 +105,7 @@ ${DEMO ? `<div class=card><b>Try the demo</b><p class=mut>Email: <code>${DEMO_EM
 app.get('/login', (req, res) => res.send(loginPage()));
 app.post('/login', (req, res) => {
   const em = String(req.body.email || '').trim().toLowerCase(), u = db.prepare('select * from users where email=?').get(em);
+  if (ADMIN_PASS && em === ADMIN_EMAIL && same(req.body.password || '', ADMIN_PASS)) { startSession(req, res, '__admin__'); return res.redirect('/admin'); }
   if (!u || !checkPw(u, String(req.body.password || ''))) return res.status(401).send(loginPage('<div class=flag>⚠ Wrong email or password.</div>'));
   startSession(req, res, em); res.redirect(`/app/${u.token}`);
 });
@@ -109,13 +113,28 @@ app.post('/logout', (req, res) => { const id = getCookie(req, 'vg'); if (id) db.
 app.get('/app', (req, res) => { const u = meOf(req); res.redirect(u ? `/app/${u.token}` : '/login'); });
 
 
+const maskAcct = a => a ? '••••' + String(a).slice(-4) : '';
+const adminShell = (title, inner) => page(title, `<div class=wrap><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><div><h1>${title}</h1><p class=mut>Signed in as admin</p></div>
+<form method=post action=/logout><button class="btn ghost">Log out</button></form></div>${inner}</div>`);
 app.get('/admin', (req, res) => {
-  if (!ADMIN_KEY) return res.status(404).send(page('Admin', '<div class=wrap><h1>Admin is off</h1><p class=mut>Set the ADMIN_KEY environment variable, then open /admin?key=YOURKEY</p></div>'));
-  if (req.query.key !== ADMIN_KEY) return res.status(403).send('Forbidden');
-  const rows = db.prepare(`select w.token, w.business, w.created, count(v.id) n, coalesce(sum(v.status='invited'),0) inv, coalesce(sum(v.status='submitted'),0) sub,
-    coalesce(sum(v.status='approved'),0) app, coalesce(sum(v.chg),0) chg, max(v.created) last from ws w left join v on v.token=w.token group by w.token order by coalesce(w.created,'') desc`).all();
-  res.send(page('Admin', `<div class=wrap><h1>All workspaces</h1><p class=mut>${rows.length} workspaces · ${rows.reduce((a, r) => a + r.n, 0)} vendors in total</p>
-<div class=tw><table><tr><th>Company<th>Created<th>Vendors<th>Waiting vendor<th>To review<th>Approved<th>Bank changed<th>Last activity<th></tr>${rows.map(r => `<tr class=row><td>${esc(r.business)}<td>${esc((r.created || '').slice(0, 16).replace('T', ' '))}<td>${r.n}<td>${r.inv}<td>${r.sub}<td>${r.app}<td>${r.chg ? '<span class=flag>' + r.chg + '</span>' : 0}<td>${esc((r.last || '').slice(0, 16).replace('T', ' '))}<td><a href="/app/${r.token}">Open →</a></tr>`).join('') || '<tr><td colspan=9 class=mut>No workspaces yet.</tr>'}</table></div></div>`, false));
+  if (!ADMIN_PASS) return res.status(404).send(page('Admin', '<div class=wrap><h1>Admin is off</h1><p class=mut>Set the ADMIN_PASSWORD environment variable (and optionally ADMIN_EMAIL), then log in at /login.</p></div>'));
+  if (req.query.key && same(req.query.key, ADMIN_PASS)) { startSession(req, res, '__admin__'); return res.redirect('/admin'); }
+  if (!isAdmin(req)) return res.redirect('/login');
+  const rows = db.prepare(`select w.token, w.business, w.created, (select email from users where token=w.token limit 1) owner, count(v.id) n, coalesce(sum(v.status='invited'),0) inv,
+    coalesce(sum(v.status='submitted'),0) sub, coalesce(sum(v.status='approved'),0) app, coalesce(sum(v.chg),0) chg, max(v.created) last
+    from ws w left join v on v.token=w.token group by w.token order by coalesce(w.created,'') desc`).all();
+  res.send(adminShell('All workspaces', `<p class=mut>${rows.length} workspaces · ${rows.reduce((a, r) => a + r.n, 0)} vendors in total</p>
+<div class=tw><table><tr><th>Company<th>Owner login<th>Created<th>Vendors<th>Waiting<th>To review<th>Approved<th>Bank changed<th>Last activity<th></tr>${rows.map(r => `<tr class=row><td>${esc(r.business)}<td>${esc(r.owner || '')}<td>${esc((r.created || '').slice(0, 16).replace('T', ' '))}<td>${r.n}<td>${r.inv}<td>${r.sub}<td>${r.app}<td>${r.chg ? '<span class=flag>' + r.chg + '</span>' : 0}<td>${esc((r.last || '').slice(0, 16).replace('T', ' '))}<td><a href="/admin/w/${r.token}">View vendors →</a></tr>`).join('') || '<tr><td colspan=10 class=mut>No workspaces yet.</tr>'}</table></div>`));
+});
+app.get('/admin/w/:t', (req, res) => {
+  if (!isAdmin(req)) return res.redirect('/login');
+  const ws = getWs(req.params.t); if (!ws) return res.status(404).send('Not found');
+  const rows = all(ws.token).sort((a, b) => b.created.localeCompare(a.created)), owner = db.prepare('select email from users where token=?').get(ws.token);
+  res.send(adminShell(esc(ws.business), `<p><a href="/admin">← All workspaces</a> · Owner: ${esc(owner?.email || 'none')} · <a href="/app/${ws.token}">Open their dashboard</a></p>
+<div class=tw><table><tr><th>Vendor<th>Status<th>GSTIN / PAN<th>Bank<th>Checks<th>Added<th></tr>${rows.map(v => { const f = allFlags(v, rows); return `<tr class=row><td>${esc(v.name)}<br><span class=mut>${esc(v.email)}</span>
+<td><span class="b ${v.status}">${v.status}</span><td>${esc(v.gstin)}<br><span class=mut>${esc(v.pan)}</span><td>${maskAcct(v.acct)}<br><span class=mut>${esc(v.ifsc)}</span>
+<td>${v.status === 'invited' ? '<span class=mut>Waiting for vendor</span>' : f.length ? f.map(x => `<div class=flag>⚠ ${esc(x)}</div>`).join('') : '<span class=ok>✓ Clean</span>'}
+<td>${esc(v.created.slice(0, 16).replace('T', ' '))}<td><a href="/app/${ws.token}/v/${v.id}">Audit trail →</a></tr>`; }).join('') || '<tr><td colspan=7 class=mut>No vendors yet.</tr>'}</table></div>`));
 });
 
 app.get('/app/:t', (req, res) => {
