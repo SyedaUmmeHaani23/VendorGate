@@ -140,9 +140,10 @@ app.get('/app/:t/v/:id', (req, res) => {
   const f = allFlags(v, all(ws.token));
   const st = s => `<form method=post action="/app/${ws.token}/v/${v.id}/status" style=display:inline><input type=hidden name=status value=${s}><button class="${s === 'rejected' ? 'red' : s === 'hold' ? 'grey' : ''}">${s[0].toUpperCase() + s.slice(1)}</button></form>`;
   res.send(page('Review vendor', `<div class=wrap><a href="/app/${ws.token}">← Back</a><h1>${esc(v.name)}</h1>
-<p>Status: <span class="b ${v.status}">${v.status}</span> · Vendor link: <a href="/v/${v.id}">/v/${v.id}</a></p>
+<p>Status: <span class="b ${v.status}">${v.status}</span> · </p><p><button type=button class="btn ghost" data-u="${BASE}/v/${v.id}" onclick="var b=this;navigator.clipboard.writeText(b.dataset.u).then(function(){b.textContent='Copied ✓'}).catch(function(){prompt('Copy this link',b.dataset.u)})">Copy vendor link</button> <a href="/v/${v.id}" target=_blank>Open vendor form ↗</a></p>
 ${v.gstin && gstOk(v.gstin) ? `<p class=ok>GSTIN valid · State: ${STATES[v.gstin.slice(0, 2)] || 'code ' + v.gstin.slice(0, 2)} · PAN inside GSTIN: ${v.gstin.slice(2, 12)}</p>` : ''}
 ${f.map(x => `<div class=flag>⚠ ${esc(x)}</div>`).join('')}
+${v.chg ? `<form method=post action="/app/${ws.token}/v/${v.id}/verify" class=card><b>Bank details changed after approval</b><p class=mut>Call the vendor on a number you already had, not one from the email. Then record who you spoke to.</p>Spoke to<input name=who required placeholder="e.g. Ravi, Sharma accounts"><button>✓ Verified by phone</button></form>` : ''}
 <form method=post class=card>${fieldsHtml(v)}<button>Save changes</button></form>
 <p>${st('approved')}${st('hold')}${st('rejected')}</p>
 <h3>Audit trail</h3><pre class=mut>${esc(v.audit)}</pre></div>`));
@@ -153,11 +154,17 @@ app.post('/app/:t/v/:id', (req, res) => {
   saveFields(v, req.body, 'Finance'); res.redirect(`/app/${req.params.t}/v/${v.id}`);
 });
 
+app.post('/app/:t/v/:id/verify', (req, res) => {
+  const v = db.prepare('select * from v where id=? and token=?').get(req.params.id, req.params.t); if (!v) return res.status(404).send('Not found');
+  const who = String(req.body.who || '').trim().slice(0, 80) || 'vendor contact', by = meOf(req)?.email || 'Finance';
+  db.prepare('update v set chg=0,audit=? where id=?').run(stamp(v, `Bank change VERIFIED BY PHONE with ${who} (recorded by ${by})`), v.id);
+  res.redirect(`/app/${req.params.t}/v/${v.id}`);
+});
 app.post('/app/:t/v/:id/status', (req, res) => {
   const v = db.prepare('select * from v where id=? and token=?').get(req.params.id, req.params.t); if (!v) return res.status(404).send('Not found');
   const s = ['approved', 'hold', 'rejected'].includes(req.body.status) ? req.body.status : null; if (!s) return res.status(400).send('Bad status');
-  if (s === 'approved' && (flags(v, all(v.token)).length || !v.gstin || !v.acct || !v.ifsc))
-    return res.send(page('Blocked', `<h1>Cannot approve yet</h1><p>Fix the red flags and fill GSTIN and bank details first.</p><a href="/app/${v.token}/v/${v.id}">← Back</a>`));
+  if (s === 'approved' && (flags(v, all(v.token)).length || v.chg || !v.gstin || !v.acct || !v.ifsc))
+    return res.send(page('Blocked', `<h1>Cannot approve yet</h1><p>Fix the red flags, verify any bank change by phone, and fill GSTIN and bank details first.</p><a href="/app/${v.token}/v/${v.id}">← Back</a>`));
   db.prepare('update v set status=?,chg=0,audit=? where id=?').run(s, stamp(v, `Finance marked ${s}`), v.id);
   res.redirect(`/app/${req.params.t}`);
 });
@@ -226,12 +233,13 @@ const mkGst = (st, pan) => { const b = st + pan + '1Z'; return b + gstCheck(b); 
 if (DEMO && !getWs(DEMO)) {
   const now = new Date().toISOString();
   db.prepare('insert into ws(token,business,created) values(?,?,?)').run(DEMO, 'Demo Company', now);
-  const add = (name, email, pan, acct, ifsc, st, status, pan2) => db.prepare('insert into v values(?,?,?,?,?,?,?,?,?,?,0,?,?)').run(randomBytes(4).toString('hex'), DEMO, name, email,
-    pan ? mkGst(st, pan) : '', pan2 || pan, acct, ifsc, name, status, now.slice(0, 16).replace('T', ' ') + '  Seeded demo vendor\n', now);
+  const add = (name, email, pan, acct, ifsc, st, status, pan2, chg) => db.prepare('insert into v values(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(randomBytes(4).toString('hex'), DEMO, name, email,
+    pan ? mkGst(st, pan) : '', pan2 || pan, acct, ifsc, name, status, chg || 0, now.slice(0, 16).replace('T', ' ') + '  Seeded demo vendor\n', now);
   add('Sharma Packaging', 'accounts@sharma.in', 'ABCDE1234F', '50100123456789', 'HDFC0001234', '29', 'submitted');
   add('Zen Traders', 'pay@zentraders.in', 'AAACZ4321B', '70300555566667', 'SBIN0001111', '27', 'submitted');
   add('Priya Textiles', 'hello@priyatextiles.in', 'AAAPT2222M', '70300555566667', 'SBIN0001111', '24', 'approved');
   add('Kiran Logistics', 'ap@kiranlogistics.in', 'AAAPK1111L', '60200987654321', 'ICIC0000456', '33', 'submitted', 'AAAPK9999L');
+  add('Ravi Steel Works', 'accounts@ravisteel.in', 'AAARS3333K', '80400111122223', 'AXIS0000789', '29', 'submitted', '', 1);
   add('Acme Foods', 'finance@acmefoods.in', '', '', '', '', 'invited');
 }
 if (DEMO && !db.prepare('select 1 from users where email=?').get(DEMO_EMAIL)) addUser(DEMO_EMAIL, DEMO_PASS, DEMO);
